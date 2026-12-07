@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gamma-ocsr"
+version = "1.1.0"
+description = "ODAN-OCSR Gamma v1.1 inference engine (organic, organometallic, and Markush OCSR)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "rdkit>=2024.3",
+    "timm>=1.0.0",
+    "torch>=2.4.0",
+]
+
+[project.optional-dependencies]
+hub = ["huggingface_hub>=0.24"]
+remote = ["celery>=5.3"]
+
+[tool.setuptools.packages.find]
+include = ["gamma_ocsr*"]
+
+[tool.setuptools.package-data]
+gamma_ocsr = ["data/*.json", "data/*.csv"]
