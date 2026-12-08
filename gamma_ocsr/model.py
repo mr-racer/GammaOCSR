@@ -172,8 +172,21 @@ class SwiGLU(nn.Module):
         self.w_up = nn.Linear(d_model, ffn_dim, bias=False)
         self.w_down = nn.Linear(ffn_dim, d_model, bias=False)
         self.drop = nn.Dropout(dropout)
+        self._w_gate_up: Optional[torch.Tensor] = None
+
+    def fuse_gate_up(self) -> None:
+        """Pack `w_gate` and `w_up` into one contiguous matrix (0 extra VRAM, 1 GEMM instead of 2)."""
+        ffn_dim = self.w_gate.out_features
+        gu = torch.cat([self.w_gate.weight.data, self.w_up.weight.data], dim=0).contiguous()
+        self.w_gate.weight = nn.Parameter(gu[:ffn_dim], requires_grad=False)
+        self.w_up.weight = nn.Parameter(gu[ffn_dim:], requires_grad=False)
+        self._w_gate_up = gu
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gu = self._w_gate_up
+        if gu is not None and not self.training and gu.device == x.device and gu.dtype == x.dtype:
+            gate, up = F.linear(x, gu).chunk(2, dim=-1)
+            return self.w_down(F.silu(gate) * up)
         return self.w_down(self.drop(F.silu(self.w_gate(x)) * self.w_up(x)))
 
 

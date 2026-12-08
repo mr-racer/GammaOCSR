@@ -28,9 +28,11 @@ __all__ = [
     "COUNT_NAMES_BETA",
     "DEFAULT_RERANKER_CFG",
     "GammaOCSR",
+    "GpuBatchItem",
     "OdanBetaTokenizer",
     "PRESENCE_DIM",
     "PlausibilityReport",
+    "PreprocessedCrop",
     "RerankedPrediction",
     "canon_v3",
     "canonical_equiv_key",
@@ -53,7 +55,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name == "GammaOCSR":
-        from .interface import GammaOCSR
-        return GammaOCSR
+    if name in ("GammaOCSR", "GpuBatchItem", "PreprocessedCrop"):
+        from . import interface
+        return getattr(interface, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -162,6 +162,27 @@ def _default_prefix_for_item(it: dict) -> str:
     return PREFIX_CANON if it.get("is_metal") else PREFIX_SPATIAL
 
 
+def _check_escalate_adaptive(
+    raw_g: str,
+    conf_g: float,
+    route: str,
+    c16: Optional[List[float]],
+    p98: Optional[List[float]],
+    q3: Optional[List[float]],
+    conf_thresh: float = 0.82,
+    head_pen_thresh: float = 0.85,
+    w_carbon: float = 1.0,
+) -> Tuple[bool, Optional[str], bool]:
+    """Return `(should_escalate, expanded_cxsmiles, head_veto)` so non-escalated items reuse `exp_g`."""
+    if not raw_g or conf_g < conf_thresh or "<r>" in raw_g or route == PREFIX_CANON:
+        return True, None, False
+    exp_g = expand_odan_beta_esmiles(raw_g)
+    if not exp_g:
+        return True, None, False
+    pen_g, vt_g = pure_chem_head_score(exp_g, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3)
+    return bool(vt_g or pen_g > head_pen_thresh), exp_g, bool(vt_g)
+
+
 def _should_escalate_adaptive(
     raw_g: str,
     conf_g: float,
@@ -173,13 +194,11 @@ def _should_escalate_adaptive(
     head_pen_thresh: float = 0.85,
     w_carbon: float = 1.0,
 ) -> bool:
-    if not raw_g or conf_g < conf_thresh or "<r>" in raw_g or route == PREFIX_CANON:
-        return True
-    exp_g = expand_odan_beta_esmiles(raw_g)
-    if not exp_g:
-        return True
-    pen_g, vt_g = pure_chem_head_score(exp_g, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3)
-    return bool(vt_g or pen_g > head_pen_thresh)
+    esc, _, _ = _check_escalate_adaptive(
+        raw_g, conf_g, route, c16, p98, q3,
+        conf_thresh=conf_thresh, head_pen_thresh=head_pen_thresh, w_carbon=w_carbon,
+    )
+    return esc
 
 
 @torch.inference_mode()

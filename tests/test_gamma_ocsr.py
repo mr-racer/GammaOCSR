@@ -100,3 +100,78 @@ def test_remote_encode_decode_roundtrip():
     dec = decode_image(b64)
     assert dec.shape == img.shape
     assert np.array_equal(dec, img)
+
+
+def test_swiglu_fuse_gate_up_exact_parity():
+    try:
+        import torch
+        from gamma_ocsr.model import SwiGLU
+    except ImportError as exc:
+        import pytest
+        pytest.skip(f"optional dep missing: {exc}")
+
+    torch.manual_seed(0)
+    ffn = SwiGLU(d_model=32, ffn_dim=64, dropout=0.0).eval()
+    x = torch.randn(4, 3, 32)
+    with torch.inference_mode():
+        y_ref = ffn(x)
+        ffn.fuse_gate_up()
+        y_fused = ffn(x)
+    assert torch.allclose(y_ref, y_fused, atol=1e-5)
+    # state_dict keeps w_gate / w_up keys intact
+    sd = ffn.state_dict()
+    assert "w_gate.weight" in sd and "w_up.weight" in sd and "w_down.weight" in sd
+
+
+def test_rerank_single_beam_pre_expanded_matches_full():
+    tok = OdanBetaTokenizer()
+    esmi = "<ord:spatial>CCOC(C)=O<sep>"
+    ids = tok.encode(esmi)
+    exp = expand_odan_beta_esmiles(esmi)
+    full = rerank_beams([(esmi, 0.95, 0.0, ids)], tok)
+    fast = rerank_beams([(esmi, 0.95, 0.0, ids)], tok, pre_expanded=exp, compute_veto=False)
+    assert fast.cxsmiles == full.cxsmiles
+    assert fast.raw_esmiles == full.raw_esmiles
+    assert fast.token_ids == full.token_ids
+    assert fast.confidence == full.confidence
+
+
+def test_build_cross_attn_mask_none_and_additive():
+    try:
+        import torch
+        from gamma_ocsr.beta_model import OdanBetaOCSRModel
+    except ImportError as exc:
+        import pytest
+        pytest.skip(f"optional dep missing: {exc}")
+
+    all_valid = torch.zeros((2, 16), dtype=torch.bool)
+    assert OdanBetaOCSRModel._build_cross_attn_mask(all_valid, 2, 16, torch.float32) is None
+    with_pad = torch.zeros((2, 16), dtype=torch.bool)
+    with_pad[0, 12:] = True
+    m = OdanBetaOCSRModel._build_cross_attn_mask(with_pad, 2, 16, torch.float32)
+    assert m is not None and m.shape == (2, 1, 1, 16)
+    assert (m[0, 0, 0, :12] == 0.0).all()
+    assert torch.isinf(m[0, 0, 0, 12:]).all() and (m[0, 0, 0, 12:] < 0).all()
+    assert (m[1] == 0.0).all()
+
+
+def test_prepare_one_image_and_pack_prepared_crops():
+    try:
+        import torch
+        from gamma_ocsr.interface import PreprocessedCrop, _pack_prepared_crops, _prepare_one_image
+    except ImportError as exc:
+        import pytest
+        pytest.skip(f"optional dep missing: {exc}")
+
+    img = np.full((80, 120, 3), 255, dtype=np.uint8)
+    crop = _prepare_one_image(img, 448, 576)
+    assert isinstance(crop, PreprocessedCrop)
+    assert crop.arr_u8.shape == (448, 576, 3)
+    assert crop.orig_wh == (120, 80)
+
+    u8_t, vhw_t, ok_idx, orig_whs, rxrys = _pack_prepared_crops([crop, None, crop], 448, 576, pin_memory=False)
+    assert u8_t is not None and vhw_t is not None
+    assert u8_t.shape == (2, 448, 576, 3) and u8_t.dtype == torch.uint8
+    assert ok_idx == [0, 2]
+    assert orig_whs == [(120, 80), (120, 80)]
+    assert len(rxrys) == 2

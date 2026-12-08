@@ -260,6 +260,178 @@ class ConvNeXtBetaEncoder(nn.Module):
         return tokens, pos, vis_pad_mask, pred_counts, pred_presence
 
 
+class _SharedDecodeGraphRunner:
+    """Shared-pool, single-workspace CUDA Graph runner for `T == 1` autoregressive decode steps.
+
+    - Uses ONE `torch.cuda.graph_pool_handle()` across all `(b_bucket, beam_k, has_vis_mask)` graphs
+      so intermediate activation memory is reused instead of multiplied per bucket.
+    - Uses ONE static workspace (`ws_cross_k/v`, `ws_self_k/v`, `ws_scratch_k/v`) shared across greedy
+      and beam buckets (`cap=128` covers ~95%+ of prod tokens; steps >= 128 fall back seamlessly to eager).
+    - Pure PyTorch (zero `g++` / Triton / TensorRT dependencies).
+    """
+
+    BUCKETS_GREEDY = (1, 2, 4, 8, 16, 32, 64)
+    BUCKETS_BEAM = (1, 2, 4, 8)
+
+    def __init__(
+        self,
+        model: "OdanBetaOCSRModel",
+        b_max: int,
+        n_vis: int,
+        dtype: torch.dtype,
+        cap: int = 128,
+        bk_max: int = 64,
+    ) -> None:
+        self.model = model
+        self.device = model.embed_tokens.weight.device
+        self.dtype = dtype
+        self.n_layers = model.n_layers
+        self.nh = model.d_model // model.head_dim
+        self.hd = model.head_dim
+        self.d_model = model.d_model
+        self.n_vis = int(n_vis)
+        self.cap = int(cap)
+        self.b_max = self._next_bucket(max(1, int(b_max)), self.BUCKETS_GREEDY)
+        self.bk_max = max(int(bk_max), self.b_max)
+
+        self.pool = torch.cuda.graph_pool_handle()
+        self.graphs: Dict[Tuple[int, int, bool], Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+
+        # Static workspace tensors bound into captured CUDA graphs (zeros prevent NaN on padded bucket lanes).
+        # Allocate outside InferenceMode so workspace stays writable under both `no_grad()` and `inference_mode()`.
+        with torch.inference_mode(False), torch.no_grad():
+            self.ws_cross_k = [
+                torch.zeros((self.b_max, self.nh, self.n_vis, self.hd), device=self.device, dtype=dtype)
+                for _ in range(self.n_layers)
+            ]
+            self.ws_cross_v = [
+                torch.zeros((self.b_max, self.nh, self.n_vis, self.hd), device=self.device, dtype=dtype)
+                for _ in range(self.n_layers)
+            ]
+            self.ws_vis_mask = torch.zeros((self.b_max, 1, 1, self.n_vis), device=self.device, dtype=dtype)
+            self.ws_self_k = [
+                torch.zeros((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
+                for _ in range(self.n_layers)
+            ]
+            self.ws_self_v = [
+                torch.zeros((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
+                for _ in range(self.n_layers)
+            ]
+            self.ws_scratch_k = torch.empty((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
+            self.ws_scratch_v = torch.empty((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
+            self.ws_tok_in = torch.zeros((self.bk_max, 1), device=self.device, dtype=torch.long)
+            self.ws_pos_t = torch.zeros((1,), device=self.device, dtype=torch.long)
+            self.ws_arange_cap = torch.arange(self.cap, device=self.device, dtype=torch.long).view(1, 1, 1, self.cap)
+            self.ws_self_mask = torch.zeros((1, 1, 1, self.cap), device=self.device, dtype=dtype)
+            self._zero_s = torch.zeros((), device=self.device, dtype=dtype)
+            self._neginf_s = torch.tensor(float("-inf"), device=self.device, dtype=dtype)
+
+    @staticmethod
+    def _next_bucket(n: int, buckets: Tuple[int, ...]) -> int:
+        for b in buckets:
+            if b >= n:
+                return b
+        return buckets[-1]
+
+    def can_fit(self, b_img: int, beam_k: int, n_vis: int) -> bool:
+        if n_vis != self.n_vis:
+            return False
+        if beam_k <= 1:
+            return 1 <= b_img <= self.b_max
+        return 1 <= b_img <= self.BUCKETS_BEAM[-1] and (b_img * beam_k) <= self.bk_max
+
+    def bucket_for(self, b_img: int, beam_k: int) -> int:
+        buckets = self.BUCKETS_GREEDY if beam_k <= 1 else self.BUCKETS_BEAM
+        return self._next_bucket(b_img, buckets)
+
+    def _get_or_capture(self, b_bucket: int, beam_k: int, has_vis_mask: bool):
+        key = (b_bucket, beam_k, has_vis_mask)
+        entry = self.graphs.get(key)
+        if entry is not None:
+            return entry
+
+        m = self.model
+        bk = b_bucket * beam_k
+        nh, hd, D = self.nh, self.hd, self.d_model
+        tok_view = self.ws_tok_in[:bk]
+        sk_views = [t[:bk] for t in self.ws_self_k]
+        sv_views = [t[:bk] for t in self.ws_self_v]
+        ck_views = [t[:b_bucket] for t in self.ws_cross_k]
+        cv_views = [t[:b_bucket] for t in self.ws_cross_v]
+        vm_view = self.ws_vis_mask[:b_bucket] if has_vis_mask else None
+        rope_cos = m.rope_cos if m.rope_cos.dtype == self.dtype else m.rope_cos.to(self.dtype)
+        rope_sin = m.rope_sin if m.rope_sin.dtype == self.dtype else m.rope_sin.to(self.dtype)
+        shared_beam_cross = beam_k > 1
+
+        def _body() -> Tuple[torch.Tensor, torch.Tensor]:
+            torch.where(self.ws_arange_cap <= self.ws_pos_t, self._zero_s, self._neginf_s, out=self.ws_self_mask)
+            x = m.embed_tokens(tok_view)
+            cos = rope_cos.index_select(2, self.ws_pos_t)
+            sin = rope_sin.index_select(2, self.ws_pos_t)
+            for li, layer in enumerate(m.layers):
+                h = layer.norm1(x)
+                q, k, v = layer.qkv(h).view(bk, 1, 3, nh, hd).unbind(dim=2)
+                q = _apply_1d_rope(q.transpose(1, 2), cos, sin)
+                k = _apply_1d_rope(k.transpose(1, 2), cos, sin)
+                v = v.transpose(1, 2)
+                sk_views[li].index_copy_(2, self.ws_pos_t, k)
+                sv_views[li].index_copy_(2, self.ws_pos_t, v)
+                attn_s = F.scaled_dot_product_attention(q, sk_views[li], sv_views[li], attn_mask=self.ws_self_mask)
+                x = x + layer.o_self(attn_s.transpose(1, 2).contiguous().view(bk, 1, D))
+
+                hc = layer.norm2(x)
+                if shared_beam_cross:
+                    qc = layer.q_cross(hc).view(b_bucket, beam_k, nh, hd).transpose(1, 2)
+                else:
+                    qc = layer.q_cross(hc).view(bk, 1, nh, hd).transpose(1, 2)
+                attn_c = F.scaled_dot_product_attention(qc, ck_views[li], cv_views[li], attn_mask=vm_view)
+                x = x + layer.o_cross(attn_c.transpose(1, 2).contiguous().view(bk, 1, D))
+
+                x = x + layer.ffn(layer.norm3(x))
+            h_last = m.final_norm(x[:, -1, :])
+            return m.lm_head(h_last), m.coord_conf_head(h_last)
+
+        # Save live KV prefix at pos=0..1 before warmup clobbers pos=0; capture at a safe dummy pos
+        saved_pos = int(self.ws_pos_t.item())
+        self.ws_pos_t.fill_(self.cap - 1)
+        self.ws_tok_in[:bk].zero_()
+        cap_stream = torch.cuda.Stream(device=self.device)
+        cap_stream.wait_stream(torch.cuda.current_stream(self.device))
+        amp_ctx, _ = m._inference_amp_and_dtype(self.device)
+        with torch.cuda.stream(cap_stream), torch.inference_mode(), amp_ctx:
+            for _ in range(3):
+                out_l, out_c = _body()
+        torch.cuda.current_stream(self.device).wait_stream(cap_stream)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.inference_mode(), amp_ctx, torch.cuda.graph(g, pool=self.pool):
+            out_l, out_c = _body()
+        self.ws_pos_t.fill_(saved_pos)
+        entry = (g, out_l, out_c)
+        self.graphs[key] = entry
+        return entry
+
+    @torch.inference_mode()
+    def step(
+        self,
+        tok_ids: torch.Tensor,
+        pos: int,
+        b_actual: int,
+        beam_k: int,
+        has_vis_mask: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b_bucket = self.bucket_for(b_actual, beam_k)
+        bk_actual = b_actual * beam_k
+        bk_bucket = b_bucket * beam_k
+        g, out_l, out_c = self._get_or_capture(b_bucket, beam_k, has_vis_mask)
+        self.ws_tok_in[:bk_actual].copy_(tok_ids)
+        if bk_actual < bk_bucket:
+            self.ws_tok_in[bk_actual:bk_bucket].zero_()
+        self.ws_pos_t.fill_(pos)
+        g.replay()
+        return out_l[:bk_actual], out_c[:bk_actual]
+
+
 class OdanBetaOCSRModel(nn.Module):
     """ODAN-OCSR Beta v1 Full Vision-Autoregressive Model (`~54.0M` params)."""
 
@@ -304,6 +476,7 @@ class OdanBetaOCSRModel(nn.Module):
         freqs = torch.outer(t, inv_freq)
         self.register_buffer("rope_cos", freqs.cos().view(1, 1, max_seq_len, self.head_dim // 2), persistent=False)
         self.register_buffer("rope_sin", freqs.sin().view(1, 1, max_seq_len, self.head_dim // 2), persistent=False)
+        self._decode_graph_runner: Optional[_SharedDecodeGraphRunner] = None
         self._init_decoder_weights()
 
     def _init_decoder_weights(self) -> None:
@@ -401,6 +574,9 @@ class OdanBetaOCSRModel(nn.Module):
         if channels_last and dev.type == "cuda":
             self.encoder.backbone = self.encoder.backbone.to(memory_format=torch.channels_last)
             self.encoder.s8_down = self.encoder.s8_down.to(memory_format=torch.channels_last)
+        for layer in self.layers:
+            layer.ffn.fuse_gate_up()
+        self._decode_graph_runner = None
         return self
 
     def _inference_amp_and_dtype(self, device: torch.device) -> Tuple[torch.amp.autocast, torch.dtype]:
@@ -475,11 +651,54 @@ class OdanBetaOCSRModel(nn.Module):
                 torch.cat(p98s, dim=0),
             )
 
+    def _get_decode_graph_runner(
+        self,
+        b_needed: int,
+        n_vis: int,
+        compute_dt: torch.dtype,
+        bk_needed: int = 64,
+    ) -> Optional[_SharedDecodeGraphRunner]:
+        device = self.embed_tokens.weight.device
+        if device.type != "cuda" or b_needed > _SharedDecodeGraphRunner.BUCKETS_GREEDY[-1]:
+            return None
+        r = self._decode_graph_runner
+        if (
+            r is None
+            or r.device != device
+            or r.dtype != compute_dt
+            or r.n_vis != n_vis
+            or r.b_max < b_needed
+            or r.bk_max < bk_needed
+        ):
+            new_b = max(b_needed, r.b_max if r is not None else 16)
+            new_bk = max(bk_needed, new_b, r.bk_max if r is not None else 64)
+            self._decode_graph_runner = None
+            r = _SharedDecodeGraphRunner(self, b_max=new_b, n_vis=n_vis, dtype=compute_dt, cap=128, bk_max=new_bk)
+            self._decode_graph_runner = r
+        return r
+
+    @staticmethod
+    def _build_cross_attn_mask(
+        vis_pad_mask: Optional[torch.Tensor],
+        B: int,
+        N_vis: int,
+        compute_dt: torch.dtype,
+    ) -> Optional[torch.Tensor]:
+        """Return `None` when no padding exists (unlocks FlashAttention-2) or `compute_dt` additive `0/-inf` mask."""
+        if vis_pad_mask is None or not bool(vis_pad_mask.any().item()):
+            return None
+        mask = torch.zeros((B, 1, 1, N_vis), device=vis_pad_mask.device, dtype=compute_dt)
+        mask.masked_fill_(vis_pad_mask.view(B, 1, 1, N_vis), float("-inf"))
+        return mask
+
     def _precompute_cross_kv(
         self,
         vis_tokens: torch.Tensor,
         vis_pos: torch.Tensor,
         compute_dt: torch.dtype,
+        out_k: Optional[List[torch.Tensor]] = None,
+        out_v: Optional[List[torch.Tensor]] = None,
+        offset: int = 0,
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         B, N_vis, D = vis_tokens.shape
         nh = D // self.head_dim
@@ -489,10 +708,62 @@ class OdanBetaOCSRModel(nn.Module):
         vt_pos = vt + vp
         cross_k: List[torch.Tensor] = []
         cross_v: List[torch.Tensor] = []
-        for layer in self.layers:
-            cross_k.append(layer.k_cross(vt_pos).view(B, N_vis, nh, Hd).transpose(1, 2).contiguous())
-            cross_v.append(layer.v_cross(vt).view(B, N_vis, nh, Hd).transpose(1, 2).contiguous())
+        end = offset + B
+        for li, layer in enumerate(self.layers):
+            k_t = layer.k_cross(vt_pos).view(B, N_vis, nh, Hd).transpose(1, 2)
+            v_t = layer.v_cross(vt).view(B, N_vis, nh, Hd).transpose(1, 2)
+            if out_k is not None and out_v is not None:
+                out_k[li][offset:end].copy_(k_t)
+                out_v[li][offset:end].copy_(v_t)
+                cross_k.append(out_k[li][offset:end])
+                cross_v.append(out_v[li][offset:end])
+            else:
+                cross_k.append(k_t.contiguous())
+                cross_v.append(v_t.contiguous())
         return cross_k, cross_v
+
+    @staticmethod
+    def _permute_in_place_layers(tensors: List[torch.Tensor], n_act: int, order: torch.Tensor) -> None:
+        """Reorder `[:n_act]` in-place one layer at a time (bounded single-layer temp, preserves done slots)."""
+        for t in tensors:
+            tmp = t.index_select(0, order).contiguous()
+            t[:n_act].copy_(tmp)
+            del tmp
+
+    @torch.inference_mode()
+    def forward_decoder_from_cross_kv(
+        self,
+        input_ids: torch.Tensor,
+        cross_k: List[torch.Tensor],
+        cross_v: List[torch.Tensor],
+        attn_mask: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Teacher-forced decoder pass reusing precomputed `(cross_k, cross_v, attn_mask)` (no `vis_tokens` needed)."""
+        B, T = input_ids.shape
+        D = self.d_model
+        Hd = self.head_dim
+        nh = D // Hd
+        x = self.embed_tokens(input_ids)
+        cos = self.rope_cos[:, :, :T, :].to(x.dtype)
+        sin = self.rope_sin[:, :, :T, :].to(x.dtype)
+        for li, layer in enumerate(self.layers):
+            h = layer.norm1(x)
+            q, k, v = layer.qkv(h).view(B, T, 3, nh, Hd).unbind(dim=2)
+            q = _apply_1d_rope(q.transpose(1, 2), cos, sin)
+            k = _apply_1d_rope(k.transpose(1, 2), cos, sin)
+            v = v.transpose(1, 2)
+            attn_s = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            x = x + layer.o_self(attn_s.transpose(1, 2).contiguous().view(B, T, D))
+
+            hc = layer.norm2(x)
+            qc = layer.q_cross(hc).view(B, T, nh, Hd).transpose(1, 2)
+            attn_c = F.scaled_dot_product_attention(qc, cross_k[li], cross_v[li], attn_mask=attn_mask)
+            x = x + layer.o_cross(attn_c.transpose(1, 2).contiguous().view(B, T, D))
+            x = x + layer.ffn(layer.norm3(x))
+        h = self.final_norm(x)
+        logits = self.lm_head(h)
+        cc = self.coord_conf_head(h)
+        return logits, torch.sigmoid(cc[..., :2]), cc[..., 2]
 
     @staticmethod
     def _grow_kv_buffers(
@@ -585,8 +856,12 @@ class OdanBetaOCSRModel(nn.Module):
         sync_every: int = 8,
         compact_batch: bool = True,
         encoder_chunk_size: int = 32,
+        precomputed_cross_kv: Optional[Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = None,
+        out_conf_traces: Optional[List[List[float]]] = None,
+        use_cuda_graph: bool = True,
+        out_slot_map: Optional[List[int]] = None,
     ) -> Tuple[List[List[int]], List[List[Tuple[float, float]]], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Fast static-KV greedy decoding with zero per-token CPU sync, lazy KV growth, and active-batch compaction.
+        """Fast static-KV greedy decoding with Shared-Pool CUDA Graphs, zero per-token CPU sync, and compaction.
 
         Supports scalar `prefix_id: int` or per-item `prefix_id: Tensor[(B,)]` for mixed organic/metal batches.
         Returns `(token_ids, xy_traces, min_conf, pred_counts_16, pred_presence_98)`.
@@ -594,52 +869,90 @@ class OdanBetaOCSRModel(nn.Module):
         device = self.embed_tokens.weight.device
         amp_ctx, compute_dt = self._inference_amp_and_dtype(device)
         with amp_ctx:
-            if encoder_out is None:
-                vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = self.encode_chunked(
-                    pixel_values, valid_grid_hw, chunk_size=encoder_chunk_size
-                )
+            if precomputed_cross_kv is not None:
+                cross_k, cross_v, attn_mask = precomputed_cross_kv
+                cross_k = list(cross_k)
+                cross_v = list(cross_v)
+                B, nh, N_vis, Hd = cross_k[0].shape
+                if encoder_out is not None:
+                    _, _, _, pred_counts, pred_presence = encoder_out
+                else:
+                    pred_counts = torch.empty((B, 0), device=device)
+                    pred_presence = torch.empty((B, 0), device=device)
             else:
-                vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = encoder_out
+                if encoder_out is None:
+                    vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = self.encode_chunked(
+                        pixel_values, valid_grid_hw, chunk_size=encoder_chunk_size
+                    )
+                else:
+                    vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = encoder_out
+                B, N_vis, D = vis_tokens.shape
+                nh = D // self.head_dim
+                Hd = self.head_dim
+                attn_mask = self._build_cross_attn_mask(vis_pad_mask, B, N_vis, compute_dt)
+                cross_k, cross_v = self._precompute_cross_kv(vis_tokens, vis_pos, compute_dt)
+                vis_tokens = vis_pos = vis_pad_mask = None  # type: ignore[assignment]
 
-            B, N_vis, D = vis_tokens.shape
-            nh = D // self.head_dim
-            Hd = self.head_dim
             max_seq = max_new_tokens + 2
             pref_vec = self._resolve_prefix_ids(prefix_id, B, device)
 
-            cross_k, cross_v = self._precompute_cross_kv(vis_tokens, vis_pos, compute_dt)
-            attn_mask = (
-                (~vis_pad_mask).view(B, 1, 1, N_vis)
-                if (vis_pad_mask is not None and bool(vis_pad_mask.any().item()))
+            runner = (
+                self._get_decode_graph_runner(B, N_vis, compute_dt, bk_needed=max(64, B))
+                if (use_cuda_graph and device.type == "cuda")
                 else None
             )
-            # Release local refs so encoder outputs can be freed if we owned them
-            vis_tokens = vis_pos = vis_pad_mask = None  # type: ignore[assignment]
+            graph_active = (runner is not None) and runner.can_fit(B, 1, N_vis)
+            has_vis_mask = attn_mask is not None
+            all_orig = torch.arange(B, device=device, dtype=torch.long)
 
-            cap = min(max_seq, 96)
-            self_k = [torch.empty((B, nh, cap, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
-            self_v = [torch.empty((B, nh, cap, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
+            if graph_active:
+                assert runner is not None
+                if cross_k[0].data_ptr() != runner.ws_cross_k[0].data_ptr():
+                    for li in range(self.n_layers):
+                        runner.ws_cross_k[li][:B].copy_(cross_k[li])
+                        runner.ws_cross_v[li][:B].copy_(cross_v[li])
+                if has_vis_mask:
+                    assert attn_mask is not None
+                    if attn_mask.data_ptr() != runner.ws_vis_mask.data_ptr():
+                        runner.ws_vis_mask[:B].copy_(attn_mask)
+                    if B < runner.b_max:
+                        runner.ws_vis_mask[B:].zero_()
+                pref_ck = [t[:B] for t in runner.ws_cross_k]
+                pref_cv = [t[:B] for t in runner.ws_cross_v]
+                pref_am = runner.ws_vis_mask[:B] if has_vis_mask else None
+                cap = runner.cap
+                self_k = [t[:B] for t in runner.ws_self_k]
+                self_v = [t[:B] for t in runner.ws_self_v]
+            else:
+                pref_ck, pref_cv, pref_am = cross_k, cross_v, attn_mask
+                cap = min(max_seq, 96)
+                self_k = [torch.empty((B, nh, cap, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
+                self_v = [torch.empty((B, nh, cap, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
 
             out_ids = torch.full((B, max_seq), eos_id, device=device, dtype=torch.long)
             out_ids[:, 0] = bos_id
             out_ids[:, 1] = pref_vec
             out_xy = torch.zeros((B, max_seq, 2), device=device, dtype=compute_dt) if return_xy else None
+            out_cf = torch.ones((B, max_seq), device=device, dtype=compute_dt) if out_conf_traces is not None else None
             min_conf = torch.ones(B, device=device, dtype=torch.float32)
             active_orig = torch.arange(B, device=device, dtype=torch.long)
-            need_cc = return_xy or return_conf
+            need_cc = return_xy or return_conf or (out_cf is not None)
 
             logits, cc = self._decode_step_static(
-                out_ids[:, :2], 0, self_k, self_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=need_cc
+                out_ids[:, :2], 0, self_k, self_v, pref_ck, pref_cv, pref_am, beam_k=1, need_coord_head=need_cc
             )
+            c_prob0 = torch.sigmoid(cc[:, 2].float()) if (need_cc and cc is not None) else None
             if return_conf:
                 max_p, nxt = F.softmax(logits.float(), dim=-1).max(dim=-1)
-                c_prob0 = torch.sigmoid(cc[:, 2].float())  # type: ignore[index]
+                assert c_prob0 is not None
                 min_conf = torch.minimum(max_p, c_prob0)
             else:
                 nxt = logits.argmax(dim=-1)
             out_ids[:, 2] = nxt
             if out_xy is not None:
                 out_xy[:, 2, :] = torch.sigmoid(cc[:, :2]).to(compute_dt)  # type: ignore[index]
+            if out_cf is not None and c_prob0 is not None:
+                out_cf[:, 2] = c_prob0.to(compute_dt)
             cur_fin = nxt.eq(eos_id)
 
             eff_sync = max(1, min(sync_every, 4 if B <= 4 else sync_every))
@@ -647,17 +960,46 @@ class OdanBetaOCSRModel(nn.Module):
             for step in range(1, max_new_tokens):
                 pos = step + 1
                 end_pos = pos + 1
-                if end_pos > cap:
-                    new_cap = min(max_seq, max(end_pos, cap * 2))
-                    self._grow_kv_buffers(self_k, self_v, pos, new_cap)
-                    cap = new_cap
+                n_act = active_orig.shape[0]
+                if graph_active:
+                    assert runner is not None
+                    if end_pos > runner.cap:
+                        # Seamless fallback to eager for rare sequences > 128 tokens (no truncation, no 362-len graphs)
+                        new_cap = min(max_seq, max(end_pos, runner.cap * 2))
+                        self_k = [
+                            torch.empty((n_act, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                            for _ in range(self.n_layers)
+                        ]
+                        self_v = [
+                            torch.empty((n_act, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                            for _ in range(self.n_layers)
+                        ]
+                        for li in range(self.n_layers):
+                            self_k[li][:, :, :pos, :] = runner.ws_self_k[li][:n_act, :, :pos, :]
+                            self_v[li][:, :, :pos, :] = runner.ws_self_v[li][:n_act, :, :pos, :]
+                        cross_k = [t[:n_act].clone() for t in runner.ws_cross_k]
+                        cross_v = [t[:n_act].clone() for t in runner.ws_cross_v]
+                        attn_mask = runner.ws_vis_mask[:n_act].clone() if has_vis_mask else None
+                        cap = new_cap
+                        graph_active = False
 
-                logits, cc = self._decode_step_static(
-                    nxt.unsqueeze(1), pos, self_k, self_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=need_cc
-                )
+                if graph_active:
+                    assert runner is not None
+                    logits, cc = runner.step(nxt.unsqueeze(1), pos, n_act, 1, has_vis_mask)
+                else:
+                    if end_pos > cap:
+                        new_cap = min(max_seq, max(end_pos, cap * 2))
+                        self._grow_kv_buffers(self_k, self_v, pos, new_cap)
+                        cap = new_cap
+                    logits, cc = self._decode_step_static(
+                        nxt.unsqueeze(1), pos, self_k, self_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=need_cc
+                    )
+
+                c_prob_s = torch.sigmoid(cc[:, 2].float()) if (need_cc and cc is not None) else None
                 if return_conf:
                     max_p, nxt = F.softmax(logits.float(), dim=-1).max(dim=-1)
-                    step_conf = torch.minimum(max_p, torch.sigmoid(cc[:, 2].float()))  # type: ignore[index]
+                    assert c_prob_s is not None
+                    step_conf = torch.minimum(max_p, c_prob_s)
                     prev_mc = min_conf[active_orig]
                     min_conf[active_orig] = torch.where(cur_fin, prev_mc, torch.minimum(prev_mc, step_conf))
                 else:
@@ -666,6 +1008,8 @@ class OdanBetaOCSRModel(nn.Module):
                 out_ids[active_orig, pos + 1] = torch.where(cur_fin, eos_id, nxt)
                 if out_xy is not None:
                     out_xy[active_orig, pos + 1, :] = torch.sigmoid(cc[:, :2]).to(compute_dt)  # type: ignore[index]
+                if out_cf is not None and c_prob_s is not None:
+                    out_cf[active_orig, pos + 1] = c_prob_s.to(compute_dt)
                 max_written = pos + 1
                 cur_fin = cur_fin | nxt.eq(eos_id)
 
@@ -673,24 +1017,52 @@ class OdanBetaOCSRModel(nn.Module):
                     n_alive = int((~cur_fin).sum().item())
                     if n_alive == 0:
                         break
-                    n_act = active_orig.shape[0]
                     if compact_batch and n_act > 4 and n_alive <= (n_act * 2) // 3:
                         keep = (~cur_fin).nonzero(as_tuple=True)[0]
-                        active_orig = active_orig[keep]
-                        nxt = nxt[keep]
-                        cur_fin = cur_fin[keep]
-                        if attn_mask is not None:
-                            attn_mask = attn_mask[keep].contiguous()
-                        for li in range(self.n_layers):
-                            cross_k[li] = cross_k[li][keep].contiguous()
-                            cross_v[li] = cross_v[li][keep].contiguous()
-                            self_k[li] = self_k[li][keep].contiguous()
-                            self_v[li] = self_v[li][keep].contiguous()
+                        if graph_active:
+                            assert runner is not None
+                            done = cur_fin.nonzero(as_tuple=True)[0]
+                            order = torch.cat([keep, done], dim=0)
+                            self._permute_in_place_layers(runner.ws_cross_k, n_act, order)
+                            self._permute_in_place_layers(runner.ws_cross_v, n_act, order)
+                            if has_vis_mask:
+                                runner.ws_vis_mask[:n_act].copy_(runner.ws_vis_mask[:n_act].index_select(0, order))
+                            all_orig[:n_act] = all_orig[:n_act].index_select(0, order)
+                            for li in range(self.n_layers):
+                                tmp_k = runner.ws_self_k[li][:n_act, :, :end_pos, :].index_select(0, keep)
+                                runner.ws_self_k[li][:n_alive, :, :end_pos, :].copy_(tmp_k)
+                                del tmp_k
+                                tmp_v = runner.ws_self_v[li][:n_act, :, :end_pos, :].index_select(0, keep)
+                                runner.ws_self_v[li][:n_alive, :, :end_pos, :].copy_(tmp_v)
+                                del tmp_v
+                            active_orig = active_orig[keep]
+                            nxt = nxt[keep]
+                            cur_fin = cur_fin[keep]
+                        else:
+                            active_orig = active_orig[keep]
+                            nxt = nxt[keep]
+                            cur_fin = cur_fin[keep]
+                            if attn_mask is not None:
+                                attn_mask = attn_mask[keep].contiguous()
+                            for li in range(self.n_layers):
+                                cross_k[li] = cross_k[li][keep].contiguous()
+                                cross_v[li] = cross_v[li][keep].contiguous()
+                                self_k[li] = self_k[li][keep].contiguous()
+                                self_v[li] = self_v[li][keep].contiguous()
+
+            if out_slot_map is not None:
+                inv = [0] * B
+                for slot_i, orig_i in enumerate(all_orig.cpu().tolist()):
+                    inv[orig_i] = slot_i
+                out_slot_map[:] = inv
 
             rows = out_ids[:, : max_written + 1].cpu().tolist()
             xy_rows = out_xy[:, : max_written + 1, :].float().cpu().tolist() if out_xy is not None else None
+            cf_rows = out_cf[:, : max_written + 1].float().cpu().tolist() if out_cf is not None else None
             seqs: List[List[int]] = []
             xy_traces: List[List[Tuple[float, float]]] = []
+            if out_conf_traces is not None:
+                out_conf_traces.clear()
             for b in range(B):
                 r = rows[b]
                 try:
@@ -702,6 +1074,8 @@ class OdanBetaOCSRModel(nn.Module):
                     xy_traces.append([(float(p[0]), float(p[1])) for p in xy_rows[b][:end_i]])
                 else:
                     xy_traces.append([])
+                if out_conf_traces is not None and cf_rows is not None:
+                    out_conf_traces.append([float(v) for v in cf_rows[b][:end_i]])
 
         return seqs, xy_traces, min_conf, pred_counts, pred_presence
 
@@ -722,15 +1096,19 @@ class OdanBetaOCSRModel(nn.Module):
         compact_batch: bool = True,
         early_stopping: bool = False,
         encoder_chunk_size: int = 32,
+        early_stop_k: Optional[int] = None,
+        early_stop_patience: int = 24,
+        precomputed_cross_kv: Optional[Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = None,
+        use_cuda_graph: bool = True,
+        out_slot_map: Optional[List[int]] = None,
     ) -> Tuple[List[List[Tuple[float, List[int], float]]], torch.Tensor, torch.Tensor]:
-        """Exact GPU-resident A* Beam Search with shared un-repeated cross-KV (`K×` less VRAM & HBM reads).
+        """Exact GPU-resident A* Beam Search with shared un-repeated cross-KV and Shared-Pool CUDA Graphs.
 
         Optimizations (100% mathematically faithful to `length_penalty` + `min_conf`):
         - Un-repeated `(B, nh, N_vis, Hd)` cross-attention K/V shared across all `K` beams via `(B, nh, K, Hd)` queries.
-        - Lazily doubling static self-KV cache + single-layer ping-pong scratch buffer (zero per-step allocs, 2× fewer copies).
-        - Fully vectorized GPU top-`K` finished hypothesis pool & `int16` parent/token backpointers (0 per-token CPU loops/syncs).
+        - Shared-pool CUDA Graphs (`cap=128`) with automatic eager fallback for sequences > 128 tokens.
+        - Optional `early_stop_k` stops beam search once `early_stop_k` finished hypotheses exist (cuts looping tails).
         - Active-batch compaction drops completed crops from `B_act` on the fly.
-        - Supports scalar `prefix_id: int` or per-item `prefix_id: Tensor[(B,)]`.
         """
         K = int(beam_size)
         if K <= 1:
@@ -747,57 +1125,105 @@ class OdanBetaOCSRModel(nn.Module):
                 sync_every=sync_every,
                 compact_batch=compact_batch,
                 encoder_chunk_size=encoder_chunk_size,
+                precomputed_cross_kv=precomputed_cross_kv,
+                use_cuda_graph=use_cuda_graph,
+                out_slot_map=out_slot_map,
             )
             mc_l = min_conf.float().cpu().tolist()
             return [[(0.0, sq, float(cf))] for sq, cf in zip(seqs, mc_l)], pred_counts, pred_presence
 
+        stop_k = max(1, min(K, int(early_stop_k))) if early_stop_k is not None else K
         device = self.embed_tokens.weight.device
         amp_ctx, compute_dt = self._inference_amp_and_dtype(device)
         with amp_ctx:
-            if encoder_out is None:
-                vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = self.encode_chunked(
-                    pixel_values, valid_grid_hw, chunk_size=encoder_chunk_size
-                )
+            if precomputed_cross_kv is not None:
+                cross_k, cross_v, attn_mask = precomputed_cross_kv
+                cross_k = list(cross_k)
+                cross_v = list(cross_v)
+                B, nh, N_vis, Hd = cross_k[0].shape
+                if encoder_out is not None:
+                    _, _, _, pred_counts, pred_presence = encoder_out
+                else:
+                    pred_counts = torch.empty((B, 0), device=device)
+                    pred_presence = torch.empty((B, 0), device=device)
             else:
-                vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = encoder_out
+                if encoder_out is None:
+                    vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = self.encode_chunked(
+                        pixel_values, valid_grid_hw, chunk_size=encoder_chunk_size
+                    )
+                else:
+                    vis_tokens, vis_pos, vis_pad_mask, pred_counts, pred_presence = encoder_out
+                B, N_vis, D = vis_tokens.shape
+                nh = D // self.head_dim
+                Hd = self.head_dim
+                attn_mask = self._build_cross_attn_mask(vis_pad_mask, B, N_vis, compute_dt)
+                cross_k, cross_v = self._precompute_cross_kv(vis_tokens, vis_pos, compute_dt)
+                vis_tokens = vis_pos = vis_pad_mask = None  # type: ignore[assignment]
 
-            B, N_vis, D = vis_tokens.shape
-            nh = D // self.head_dim
-            Hd = self.head_dim
             max_seq = max_new_tokens + 2
             pref_vec = self._resolve_prefix_ids(prefix_id, B, device)
             pref_cpu = pref_vec.cpu().tolist()
 
-            # Shared un-repeated cross-KV: (B, nh, N_vis, Hd) instead of (B*K, nh, N_vis, Hd)!
-            cross_k, cross_v = self._precompute_cross_kv(vis_tokens, vis_pos, compute_dt)
-            attn_mask = (
-                (~vis_pad_mask).view(B, 1, 1, N_vis)
-                if (vis_pad_mask is not None and bool(vis_pad_mask.any().item()))
+            runner = (
+                self._get_decode_graph_runner(B, N_vis, compute_dt, bk_needed=max(64, B * K))
+                if (use_cuda_graph and device.type == "cuda" and B <= _SharedDecodeGraphRunner.BUCKETS_BEAM[-1])
                 else None
             )
-            vis_tokens = vis_pos = vis_pad_mask = None  # type: ignore[assignment]
+            graph_active = (runner is not None) and runner.can_fit(B, K, N_vis)
+            has_vis_mask = attn_mask is not None
+            all_orig = torch.arange(B, device=device, dtype=torch.long)
+
+            if graph_active:
+                assert runner is not None
+                if cross_k[0].data_ptr() != runner.ws_cross_k[0].data_ptr():
+                    for li in range(self.n_layers):
+                        runner.ws_cross_k[li][:B].copy_(cross_k[li])
+                        runner.ws_cross_v[li][:B].copy_(cross_v[li])
+                if has_vis_mask:
+                    assert attn_mask is not None
+                    if attn_mask.data_ptr() != runner.ws_vis_mask.data_ptr():
+                        runner.ws_vis_mask[:B].copy_(attn_mask)
+                    if B < runner.b_max:
+                        runner.ws_vis_mask[B:].zero_()
+                pref_ck = [t[:B] for t in runner.ws_cross_k]
+                pref_cv = [t[:B] for t in runner.ws_cross_v]
+                pref_am = runner.ws_vis_mask[:B] if has_vis_mask else None
+            else:
+                pref_ck, pref_cv, pref_am = cross_k, cross_v, attn_mask
 
             # Prefill on `B` (not `B*K`), then expand ONLY the 2-token self-KV to `B*K`!
-            cap = min(max_seq, 96)
             pref_k = [torch.empty((B, nh, 2, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
             pref_v = [torch.empty((B, nh, 2, Hd), device=device, dtype=compute_dt) for _ in range(self.n_layers)]
             cur0 = torch.stack([torch.full((B,), bos_id, dtype=torch.long, device=device), pref_vec], dim=1)
             logits0, cc0 = self._decode_step_static(
-                cur0, 0, pref_k, pref_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=True
+                cur0, 0, pref_k, pref_v, pref_ck, pref_cv, pref_am, beam_k=1, need_coord_head=True
             )
 
-            self_k: List[torch.Tensor] = []
-            self_v: List[torch.Tensor] = []
-            for li in range(self.n_layers):
-                sk = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
-                sv = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
-                sk[:, :, :2, :] = pref_k[li].repeat_interleave(K, dim=0)
-                sv[:, :, :2, :] = pref_v[li].repeat_interleave(K, dim=0)
-                self_k.append(sk)
-                self_v.append(sv)
-            del pref_k, pref_v
-            scratch_k = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
-            scratch_v = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
+            if graph_active:
+                assert runner is not None
+                cap = runner.cap
+                for li in range(self.n_layers):
+                    runner.ws_self_k[li][: B * K, :, :2, :].copy_(pref_k[li].repeat_interleave(K, dim=0))
+                    runner.ws_self_v[li][: B * K, :, :2, :].copy_(pref_v[li].repeat_interleave(K, dim=0))
+                del pref_k, pref_v
+                self_k: List[torch.Tensor] = []
+                self_v: List[torch.Tensor] = []
+                scratch_k: Optional[torch.Tensor] = None
+                scratch_v: Optional[torch.Tensor] = None
+            else:
+                cap = min(max_seq, 96)
+                self_k = []
+                self_v = []
+                for li in range(self.n_layers):
+                    sk = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
+                    sv = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
+                    sk[:, :, :2, :] = pref_k[li].repeat_interleave(K, dim=0)
+                    sv[:, :, :2, :] = pref_v[li].repeat_interleave(K, dim=0)
+                    self_k.append(sk)
+                    self_v.append(sv)
+                del pref_k, pref_v
+                scratch_k = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
+                scratch_v = torch.empty((B * K, nh, cap, Hd), device=device, dtype=compute_dt)
 
             lp0 = F.log_softmax(logits0.float(), dim=-1)  # (B, V)
             c_prob0 = torch.sigmoid(cc0[:, 2].float()).unsqueeze(1)  # type: ignore[index]  # (B, 1)
@@ -821,7 +1247,6 @@ class OdanBetaOCSRModel(nn.Module):
             fin_conf = torch.where(is_eos0, beam_conf, torch.zeros_like(beam_conf))
             fin_step = torch.zeros((B, K), device=device, dtype=hist_dt)
             fin_slot = torch.arange(K, device=device, dtype=hist_dt).unsqueeze(0).expand(B, K).clone()
-            # Keep finished pool sorted descending per image
             fin_sc, f0_ord = fin_sc.topk(K, dim=1)
             fin_conf = fin_conf.gather(1, f0_ord)
             fin_step = fin_step.gather(1, f0_ord)
@@ -830,7 +1255,6 @@ class OdanBetaOCSRModel(nn.Module):
             beam_lp = torch.where(is_eos0, torch.full_like(top_sc0, neg_inf), top_sc0)
             tok_idx = torch.where(is_eos0, torch.full_like(tok_idx, pad_id), tok_idx)
 
-            # Global output slots (populated when items compact out or at loop end)
             out_fin_sc = torch.full((B, K), neg_inf, device=device, dtype=torch.float32)
             out_fin_conf = torch.zeros((B, K), device=device, dtype=torch.float32)
             out_fin_step = torch.zeros((B, K), device=device, dtype=hist_dt)
@@ -850,24 +1274,51 @@ class OdanBetaOCSRModel(nn.Module):
                 pos = step_t
                 end_pos = pos + 1
                 n_act = active_orig.shape[0]
-                if end_pos > cap:
-                    new_cap = min(max_seq, max(end_pos, cap * 2))
-                    self._grow_kv_buffers(self_k, self_v, pos, new_cap)
-                    scratch_k = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
-                    scratch_v = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
-                    cap = new_cap
+                if graph_active:
+                    assert runner is not None
+                    if end_pos > runner.cap:
+                        new_cap = min(max_seq, max(end_pos, runner.cap * 2))
+                        self_k = [
+                            torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                            for _ in range(self.n_layers)
+                        ]
+                        self_v = [
+                            torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                            for _ in range(self.n_layers)
+                        ]
+                        for li in range(self.n_layers):
+                            self_k[li][:, :, :pos, :] = runner.ws_self_k[li][: n_act * K, :, :pos, :]
+                            self_v[li][:, :, :pos, :] = runner.ws_self_v[li][: n_act * K, :, :pos, :]
+                        cross_k = [t[:n_act].clone() for t in runner.ws_cross_k]
+                        cross_v = [t[:n_act].clone() for t in runner.ws_cross_v]
+                        attn_mask = runner.ws_vis_mask[:n_act].clone() if has_vis_mask else None
+                        scratch_k = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                        scratch_v = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                        cap = new_cap
+                        graph_active = False
 
-                logits, cc = self._decode_step_static(
-                    tok_idx.view(n_act * K, 1),
-                    pos,
-                    self_k,
-                    self_v,
-                    cross_k,
-                    cross_v,
-                    attn_mask,
-                    beam_k=K,
-                    need_coord_head=True,
-                )
+                if graph_active:
+                    assert runner is not None
+                    logits, cc = runner.step(tok_idx.view(n_act * K, 1), pos, n_act, K, has_vis_mask)
+                else:
+                    if end_pos > cap:
+                        new_cap = min(max_seq, max(end_pos, cap * 2))
+                        self._grow_kv_buffers(self_k, self_v, pos, new_cap)
+                        scratch_k = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                        scratch_v = torch.empty((n_act * K, nh, new_cap, Hd), device=device, dtype=compute_dt)
+                        cap = new_cap
+                    logits, cc = self._decode_step_static(
+                        tok_idx.view(n_act * K, 1),
+                        pos,
+                        self_k,
+                        self_v,
+                        cross_k,
+                        cross_v,
+                        attn_mask,
+                        beam_k=K,
+                        need_coord_head=True,
+                    )
+
                 lprobs_flat = F.log_softmax(logits.float(), dim=-1).view(n_act, K * V)
                 c_prob = torch.sigmoid(cc[:, 2].float()).view(n_act, K)  # type: ignore[index]
 
@@ -881,7 +1332,7 @@ class OdanBetaOCSRModel(nn.Module):
                     cand_tok_p,
                 )
 
-                # 1. Exact top-K EOS merge (same `cand_pos < K` admissibility rule as classic A* beam search)
+                # 1. Exact top-K EOS merge
                 eos_sc0 = top_sc[:, :K]
                 eos_tok0 = cand_tok[:, :K]
                 eos_par0 = cand_par[:, :K]
@@ -896,7 +1347,7 @@ class OdanBetaOCSRModel(nn.Module):
                 fin_step = torch.cat([fin_step, new_fin_step], dim=1).gather(1, f_idx)
                 fin_slot = torch.cat([fin_slot, eos_par0.to(hist_dt)], dim=1).gather(1, f_idx)
 
-                # 2. Exact top-K non-EOS active continuations (at most K of 2*K candidates are EOS -> always >= K non-EOS!)
+                # 2. Exact top-K non-EOS active continuations
                 is_non_eos = cand_tok.ne(eos_id) & top_sc.gt(-1e8)
                 act_rank_sc = torch.where(is_non_eos, top_sc, neg_inf)
                 new_lp, a_idx = act_rank_sc.topk(K, dim=1)
@@ -910,13 +1361,29 @@ class OdanBetaOCSRModel(nn.Module):
                 last_step_written[active_orig] = t
                 max_t = t
 
-                # 3. Single-pass ping-pong KV cache reorder (zero per-step allocations!)
+                # 3. KV cache reorder (in-place copy for CUDA graph workspace to preserve buffer addresses)
                 flat_par = (b_off + new_par).view(-1)
-                for li in range(self.n_layers):
-                    torch.index_select(self_k[li][:, :, :end_pos, :], 0, flat_par, out=scratch_k[:, :, :end_pos, :])
-                    self_k[li], scratch_k = scratch_k, self_k[li]
-                    torch.index_select(self_v[li][:, :, :end_pos, :], 0, flat_par, out=scratch_v[:, :, :end_pos, :])
-                    self_v[li], scratch_v = scratch_v, self_v[li]
+                if graph_active:
+                    assert runner is not None
+                    nk = n_act * K
+                    for li in range(self.n_layers):
+                        torch.index_select(
+                            runner.ws_self_k[li][:nk, :, :end_pos, :], 0, flat_par,
+                            out=runner.ws_scratch_k[:nk, :, :end_pos, :],
+                        )
+                        runner.ws_self_k[li][:nk, :, :end_pos, :].copy_(runner.ws_scratch_k[:nk, :, :end_pos, :])
+                        torch.index_select(
+                            runner.ws_self_v[li][:nk, :, :end_pos, :], 0, flat_par,
+                            out=runner.ws_scratch_v[:nk, :, :end_pos, :],
+                        )
+                        runner.ws_self_v[li][:nk, :, :end_pos, :].copy_(runner.ws_scratch_v[:nk, :, :end_pos, :])
+                else:
+                    assert scratch_k is not None and scratch_v is not None
+                    for li in range(self.n_layers):
+                        torch.index_select(self_k[li][:, :, :end_pos, :], 0, flat_par, out=scratch_k[:, :, :end_pos, :])
+                        self_k[li], scratch_k = scratch_k, self_k[li]
+                        torch.index_select(self_v[li][:, :, :end_pos, :], 0, flat_par, out=scratch_v[:, :, :end_pos, :])
+                        self_v[li], scratch_v = scratch_v, self_v[li]
 
                 beam_lp = new_lp
                 beam_conf = new_conf
@@ -925,10 +1392,16 @@ class OdanBetaOCSRModel(nn.Module):
                 # 4. Periodic GPU stopping check + active-batch compaction
                 if (t % eff_sync) == 0:
                     best_act = beam_lp.max(dim=1).values
-                    worst_fin = fin_sc[:, K - 1]
+                    worst_all = fin_sc[:, K - 1]
                     if early_stopping:
-                        done_mask = best_act.le(-1e8) | worst_fin.gt(-1e8)
+                        if stop_k < K and early_stop_patience > 0:
+                            kth_max_step = fin_step[:, :stop_k].max(dim=1).values.to(torch.int32)
+                            tail_done = fin_sc[:, stop_k - 1].gt(-1e8) & ((t - kth_max_step) >= early_stop_patience)
+                            done_mask = best_act.le(-1e8) | worst_all.gt(-1e8) | tail_done
+                        else:
+                            done_mask = best_act.le(-1e8) | fin_sc[:, stop_k - 1].gt(-1e8)
                     else:
+                        worst_fin = fin_sc[:, stop_k - 1]
                         done_mask = best_act.le(-1e8) | (worst_fin.gt(-1e8) & worst_fin.ge(best_act / max_denom))
                     n_alive = int((~done_mask).sum().item())
                     if n_alive == 0:
@@ -954,15 +1427,47 @@ class OdanBetaOCSRModel(nn.Module):
                         fin_step = fin_step[keep]
                         fin_slot = fin_slot[keep]
                         b_off = torch.arange(n_alive, device=device, dtype=torch.long).unsqueeze(1) * K
-                        if attn_mask is not None:
-                            attn_mask = attn_mask[keep].contiguous()
-                        for li in range(self.n_layers):
-                            cross_k[li] = cross_k[li][keep].contiguous()
-                            cross_v[li] = cross_v[li][keep].contiguous()
-                            self_k[li] = self_k[li][keep_bk].contiguous()
-                            self_v[li] = self_v[li][keep_bk].contiguous()
-                        scratch_k = torch.empty((n_alive * K, nh, cap, Hd), device=device, dtype=compute_dt)
-                        scratch_v = torch.empty((n_alive * K, nh, cap, Hd), device=device, dtype=compute_dt)
+                        if graph_active:
+                            assert runner is not None
+                            order = torch.cat([keep, done_idx], dim=0)
+                            self._permute_in_place_layers(runner.ws_cross_k, n_act, order)
+                            self._permute_in_place_layers(runner.ws_cross_v, n_act, order)
+                            if has_vis_mask:
+                                runner.ws_vis_mask[:n_act].copy_(runner.ws_vis_mask[:n_act].index_select(0, order))
+                            all_orig[:n_act] = all_orig[:n_act].index_select(0, order)
+                            nk_old = n_act * K
+                            nk_new = n_alive * K
+                            for li in range(self.n_layers):
+                                torch.index_select(
+                                    runner.ws_self_k[li][:nk_old, :, :end_pos, :], 0, keep_bk,
+                                    out=runner.ws_scratch_k[:nk_new, :, :end_pos, :],
+                                )
+                                runner.ws_self_k[li][:nk_new, :, :end_pos, :].copy_(
+                                    runner.ws_scratch_k[:nk_new, :, :end_pos, :]
+                                )
+                                torch.index_select(
+                                    runner.ws_self_v[li][:nk_old, :, :end_pos, :], 0, keep_bk,
+                                    out=runner.ws_scratch_v[:nk_new, :, :end_pos, :],
+                                )
+                                runner.ws_self_v[li][:nk_new, :, :end_pos, :].copy_(
+                                    runner.ws_scratch_v[:nk_new, :, :end_pos, :]
+                                )
+                        else:
+                            if attn_mask is not None:
+                                attn_mask = attn_mask[keep].contiguous()
+                            for li in range(self.n_layers):
+                                cross_k[li] = cross_k[li][keep].contiguous()
+                                cross_v[li] = cross_v[li][keep].contiguous()
+                                self_k[li] = self_k[li][keep_bk].contiguous()
+                                self_v[li] = self_v[li][keep_bk].contiguous()
+                            scratch_k = torch.empty((n_alive * K, nh, cap, Hd), device=device, dtype=compute_dt)
+                            scratch_v = torch.empty((n_alive * K, nh, cap, Hd), device=device, dtype=compute_dt)
+
+            if out_slot_map is not None:
+                inv = [0] * B
+                for slot_i, orig_i in enumerate(all_orig.cpu().tolist()):
+                    inv[orig_i] = slot_i
+                out_slot_map[:] = inv
 
             # Flush remaining active items to global outputs
             out_fin_sc[active_orig] = fin_sc
@@ -1020,29 +1525,37 @@ class OdanBetaOCSRModel(nn.Module):
     @torch.inference_mode()
     def score_ring_grounding_xy(
         self,
-        vis_tokens_1: torch.Tensor,
-        vis_pos_1: torch.Tensor,
+        vis_tokens_1: Optional[torch.Tensor],
+        vis_pos_1: Optional[torch.Tensor],
         vis_pad_mask_1: Optional[torch.Tensor],
         cand_seqs: List[List[int]],
         pad_id: int,
+        precomputed_cross_kv: Optional[Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = None,
     ) -> List[List[Tuple[float, float]]]:
         """Fast single-pass teacher-forced `CoordConfHead` XY trace extraction for `<r>` ring beams (`< 1 ms`)."""
         if not cand_seqs:
             return []
-        device = vis_tokens_1.device
+        device = self.embed_tokens.weight.device
         K = len(cand_seqs)
         max_len = max(len(s) for s in cand_seqs)
         inp = torch.full((K, max_len), pad_id, dtype=torch.long, device=device)
         for i, s in enumerate(cand_seqs):
             inp[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
 
-        vt = vis_tokens_1.expand(K, -1, -1)
-        vp = vis_pos_1.expand(K, -1, -1)
-        vm = vis_pad_mask_1.expand(K, -1) if vis_pad_mask_1 is not None else None
         amp_ctx, _ = self._inference_amp_and_dtype(device)
         with amp_ctx:
-            # Shift right by 1 so `pred_xy[:, t]` predicts the coordinate of token `s[t+1]`
-            _, pred_xy, _ = self.forward_decoder(inp[:, :-1], vt, vp, vm, start_pos=0, kv_caches=None)
+            if precomputed_cross_kv is not None:
+                ck1, cv1, am1 = precomputed_cross_kv
+                ck = [t.expand(K, -1, -1, -1) for t in ck1]
+                cv = [t.expand(K, -1, -1, -1) for t in cv1]
+                am = am1.expand(K, -1, -1, -1) if am1 is not None else None
+                _, pred_xy, _ = self.forward_decoder_from_cross_kv(inp[:, :-1], ck, cv, am)
+            else:
+                assert vis_tokens_1 is not None and vis_pos_1 is not None
+                vt = vis_tokens_1.expand(K, -1, -1)
+                vp = vis_pos_1.expand(K, -1, -1)
+                vm = vis_pad_mask_1.expand(K, -1) if vis_pad_mask_1 is not None else None
+                _, pred_xy, _ = self.forward_decoder(inp[:, :-1], vt, vp, vm, start_pos=0, kv_caches=None)
         xy_cpu = pred_xy.float().tolist()
         traces: List[List[Tuple[float, float]]] = []
         for i, s in enumerate(cand_seqs):
@@ -1053,11 +1566,12 @@ class OdanBetaOCSRModel(nn.Module):
     @torch.inference_mode()
     def extract_batch_xy_conf(
         self,
-        vis_tokens: torch.Tensor,
-        vis_pos: torch.Tensor,
+        vis_tokens: Optional[torch.Tensor],
+        vis_pos: Optional[torch.Tensor],
         vis_pad_mask: Optional[torch.Tensor],
         seqs: List[List[int]],
         pad_id: int,
+        precomputed_cross_kv: Optional[Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = None,
     ) -> Tuple[List[List[Tuple[float, float]]], List[List[float]]]:
         """Single batched teacher-forced pass through `CoordConfHead` for one sequence per image (`< 1 ms`).
 
@@ -1069,7 +1583,7 @@ class OdanBetaOCSRModel(nn.Module):
         max_len = max((len(s) for s in seqs), default=0)
         if max_len < 2:
             return [[(0.0, 0.0)] * len(s) for s in seqs], [[0.0] * len(s) for s in seqs]
-        device = vis_tokens.device
+        device = self.embed_tokens.weight.device
         inp = torch.full((B, max_len), pad_id, dtype=torch.long, device=device)
         for i, s in enumerate(seqs):
             if s:
@@ -1077,9 +1591,14 @@ class OdanBetaOCSRModel(nn.Module):
 
         amp_ctx, _ = self._inference_amp_and_dtype(device)
         with amp_ctx:
-            _, pred_xy, pred_conf_logit = self.forward_decoder(
-                inp[:, :-1], vis_tokens, vis_pos, vis_pad_mask, start_pos=0, kv_caches=None
-            )
+            if precomputed_cross_kv is not None:
+                ck, cv, am = precomputed_cross_kv
+                _, pred_xy, pred_conf_logit = self.forward_decoder_from_cross_kv(inp[:, :-1], ck, cv, am)
+            else:
+                assert vis_tokens is not None and vis_pos is not None
+                _, pred_xy, pred_conf_logit = self.forward_decoder(
+                    inp[:, :-1], vis_tokens, vis_pos, vis_pad_mask, start_pos=0, kv_caches=None
+                )
         xy_cpu = pred_xy.float().cpu().tolist()
         conf_cpu = torch.sigmoid(pred_conf_logit.float()).cpu().tolist()
         xy_traces: List[List[Tuple[float, float]]] = []

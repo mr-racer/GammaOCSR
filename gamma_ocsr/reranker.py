@@ -66,9 +66,10 @@ def _has_metal_in_cxsmiles(cx_smi: str) -> bool:
 def _canonicalize_candidate(
     raw_s: str,
     enable_option_a: bool = True,
+    pre_expanded: Optional[str] = None,
 ) -> Optional[Tuple[str, str, bool, bool]]:
     """Expand & canonicalize one raw E-SMILES beam -> `(rep_cxsmiles, group_key, is_metal, is_markush)`."""
-    exp = expand_odan_beta_esmiles(raw_s)
+    exp = pre_expanded if pre_expanded is not None else expand_odan_beta_esmiles(raw_s)
     if not exp:
         return None
     is_mk = ("*" in exp.split(" |")[0]) or (" |" in exp)
@@ -115,6 +116,8 @@ def rerank_beams(
     cfg: Optional[Dict[str, float]] = None,
     length_penalty: float = 0.65,
     enable_option_a: bool = True,
+    pre_expanded: Optional[str] = None,
+    compute_veto: bool = True,
 ) -> RerankedPrediction:
     """Select the best candidate from decoded beams using the full Gamma v1.1 reranker.
 
@@ -141,15 +144,18 @@ def rerank_beams(
     # Fast path for single greedy beam (avoids redundant Marginal MAP overhead while preserving canon_v3 & veto)
     if len(beams) == 1:
         raw_s, conf_v, _, tids = beams[0]
-        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a)
+        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a, pre_expanded=pre_expanded)
         if parsed is None:
             return RerankedPrediction("", raw_s, list(tids), float(conf_v), True, False, False)
         rep, _, is_met, is_mk = parsed
-        _, vt_h = pure_chem_head_score(
-            rep, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3, w_ion_charge=w_q, q_conf_thresh=q_thr
-        )
-        pl = evaluate_plausibility(rep, prior=os_prior) if is_met else None
-        veto = bool(vt_h or (pl and pl.tier1_bad) or float(conf_v) < 0.12)
+        if compute_veto:
+            _, vt_h = pure_chem_head_score(
+                rep, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3, w_ion_charge=w_q, q_conf_thresh=q_thr
+            )
+            pl = evaluate_plausibility(rep, prior=os_prior) if is_met else None
+            veto = bool(vt_h or (pl and pl.tier1_bad) or float(conf_v) < 0.12)
+        else:
+            veto = bool(float(conf_v) < 0.12)
         return RerankedPrediction(rep, raw_s, list(tids), float(conf_v), veto, is_met, is_mk)
 
     groups: Dict[str, dict] = {}
