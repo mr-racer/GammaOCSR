@@ -182,6 +182,7 @@ class GammaOCSR:
         early_stop_patience: int = 24,
         use_cuda_graph: bool = True,
         max_graph_batch: Optional[int] = None,
+        per_item_timeout_s: float = 5.0,
     ) -> None:
         if mode not in ("greedy", "adaptive", "beam"):
             raise ValueError(f"Unsupported mode {mode!r}; expected 'greedy', 'adaptive', or 'beam'")
@@ -205,6 +206,7 @@ class GammaOCSR:
         self.head_pen_thresh = float(head_pen_thresh)
         self.num_workers = int(num_workers)
         self.use_cuda_graph = bool(use_cuda_graph) and (self.device.type == "cuda")
+        self.per_item_timeout_s = float(per_item_timeout_s)
         self.reranker_cfg = {**DEFAULT_RERANKER_CFG, **(reranker_cfg or {})}
         self.prior = prior if prior is not None else _default_prior()
         self._lock = threading.RLock()
@@ -706,6 +708,7 @@ class GammaOCSR:
                     length_penalty=self.length_penalty,
                     pre_expanded=pre_expanded[b_i],
                     compute_veto=False,
+                    per_item_timeout_s=self.per_item_timeout_s,
                 )
 
             if self._io_pool is not None and len(esc_set) >= 2:

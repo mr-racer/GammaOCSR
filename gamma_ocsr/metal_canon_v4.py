@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections import Counter
 from itertools import combinations, product
 import re
+import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from rdkit import Chem, RDLogger
@@ -33,6 +34,14 @@ RDLogger.DisableLog("rdApp.*")
 RULE_VERSION = "metal-coord-canon-v4"
 CANON_VERSION = 3
 RESONANCE_MAX = 256
+# Жесткие пороги на изолированный фрагмент перед RDKit ResonanceMolSupplier:
+# отсекают C++ экспоненциальный взрыв на MOF-лигандах (напр. триазинтрибензоат: 33 ат., 36 conj_bonds),
+# многозарядных полиазидах/гексакарбоксилатах и замещённых порфиринах, сохраняя все хелаты (<50 мс).
+RESONANCE_MAX_FRAG_ATOMS = 44
+RESONANCE_MAX_FRAG_RINGS = 5
+RESONANCE_MAX_FRAG_AROM = 24
+RESONANCE_MAX_CONJ_BONDS = 28
+RESONANCE_MAX_CONJ_CHARGED = 4
 FIXPOINT_PASSES = 3
 LABEL_ISO = 9000
 
@@ -289,9 +298,72 @@ def decode_labels(smiles: str, back: Dict[int, str], keep_stereo: bool = True) -
     return f"{smi} |${';'.join(labels.get(i, '') for i in order)}$|"
 
 
-def canonical_resonance(mol: Chem.Mol, keep_stereo: bool = True) -> str:
+def _extract_frag_submol(lig: Chem.Mol, frag_atoms: Sequence[int]) -> Tuple[Chem.Mol, List[int], Dict[int, int]]:
+    """Построить изолированную подмолекулу одного связного фрагмента `lig` для локального ResonanceMolSupplier."""
+    rw = Chem.RWMol()
+    orig_by_sub: List[int] = list(frag_atoms)
+    sub_by_orig: Dict[int, int] = {}
+    for orig_idx in orig_by_sub:
+        a = lig.GetAtomWithIdx(orig_idx)
+        new_a = Chem.Atom(a)
+        sub_idx = rw.AddAtom(new_a)
+        sub_by_orig[orig_idx] = sub_idx
+    fset = set(orig_by_sub)
+    for b in lig.GetBonds():
+        u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if u in fset and v in fset:
+            rw.AddBond(sub_by_orig[u], sub_by_orig[v], b.GetBondType())
+            nb = rw.GetBondBetweenAtoms(sub_by_orig[u], sub_by_orig[v])
+            nb.SetIsAromatic(b.GetIsAromatic())
+    sub = rw.GetMol()
+    sub.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(sub)
+    return sub, orig_by_sub, sub_by_orig
+
+
+def _has_mixed_conjugated_component(
+    sub: Chem.Mol,
+    orig_by_sub: Sequence[int],
+    contacts: Dict[int, List[int]],
+    single: Dict[int, int],
+) -> bool:
+    """True, если внутри фрагмента есть сопряжённая компонента и с ковалентным, и с дативным контактом."""
+    adj: Dict[int, List[int]] = {}
+    for b in sub.GetBonds():
+        if not b.GetIsConjugated():
+            continue
+        u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+    seen: Set[int] = set()
+    for start in adj:
+        if start in seen:
+            continue
+        comp: List[int] = []
+        stack = [start]
+        seen.add(start)
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for nxt in adj[u]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        has_s = any(orig_by_sub[idx] in single for idx in comp)
+        has_d = any(
+            orig_by_sub[idx] in contacts and len(contacts[orig_by_sub[idx]]) > single.get(orig_by_sub[idx], 0)
+            for idx in comp
+        )
+        if has_s and has_d:
+            return True
+    return False
+
+
+def canonical_resonance(mol: Chem.Mol, keep_stereo: bool = True, deadline: Optional[float] = None) -> str:
     """Minimal canonical SMILES over metal-ligand resonance forms & `mu`-bridge metal choices (C++-guarded)."""
     base = Chem.MolToSmiles(mol, isomericSmiles=keep_stereo)
+    if deadline is not None and time.monotonic() >= deadline:
+        return base
     metals = {a.GetIdx() for a in mol.GetAtoms() if is_metal(a)}
     if not metals:
         return base
@@ -319,49 +391,108 @@ def canonical_resonance(mol: Chem.Mol, keep_stereo: bool = True) -> str:
     try:
         lig.UpdatePropertyCache(strict=False)
         Chem.SanitizeMol(lig)
-        n_rings = lig.GetRingInfo().NumRings()
     except Exception:
         return base
 
-    # Mathematical pre-check: `ResonanceMolSupplier` can ONLY shift covalent charge between two metal contacts
-    # if at least one connected ligand fragment contains BOTH a covalent contact (`d in single`) AND a dative
-    # contact (`len(contacts[d]) > single.get(d, 0)`). Otherwise resonance is mathematically a no-op (only
-    # `mu`-bridge metal permutations can matter!), avoiding 10-20s C++ blowups on polycyclic salts like fluorescein!
-    has_mixed_contact_frag = False
-    for fatoms in Chem.GetMolFrags(lig, asMols=False):
-        fset = set(fatoms)
-        has_s = any(d in fset for d in single)
-        has_d = any(d in fset and len(contacts[d]) > single.get(d, 0) for d in contacts)
-        if has_s and has_d:
-            has_mixed_contact_frag = True
-            break
+    q_lig = {a.GetIdx(): a.GetFormalCharge() for a in lig.GetAtoms()}
+    lig_mol = lig.GetMol()
 
-    n_arom = sum(1 for a in lig.GetAtoms() if a.GetIsAromatic())
-    if has_mixed_contact_frag and len(single) <= 6 and lig.GetNumAtoms() <= 68 and n_rings <= 6 and n_arom <= 28:
+    # Изолируем каждый связный фрагмент, где в одной сопряжённой компоненте есть и ковалентный, и дативный контакт:
+    # чужие фрагменты (PPh3, cod, противоионы, металлы) не попадают в C++ ResonanceMolSupplier.
+    # Для каждого фрагмента проверяем строгие пределы по числу сопряжённых связей и зарядов, исключая C++ взрыв.
+    frag_variants: List[List[Tuple[Dict[int, int], List[Tuple[int, int, Chem.BondType]]]]] = []
+    total_combos = 1
+    for fatoms in Chem.GetMolFrags(lig_mol, asMols=False):
+        if deadline is not None and time.monotonic() >= deadline:
+            return base
+        fset = set(fatoms)
+        frag_single = [d for d in single if d in fset]
+        if not frag_single:
+            continue
+        if not any(d in fset and len(contacts[d]) > single.get(d, 0) for d in contacts):
+            continue
+        try:
+            sub, orig_by_sub, _ = _extract_frag_submol(lig_mol, fatoms)
+        except Exception:
+            continue
+        if not _has_mixed_conjugated_component(sub, orig_by_sub, contacts, single):
+            continue
+        sub_rings = sub.GetRingInfo().NumRings()
+        sub_arom = sum(1 for a in sub.GetAtoms() if a.GetIsAromatic())
+        conj_bonds = [b for b in sub.GetBonds() if b.GetIsConjugated()]
+        conj_atoms = {b.GetBeginAtomIdx() for b in conj_bonds} | {b.GetEndAtomIdx() for b in conj_bonds}
+        conj_charged = sum(1 for idx in conj_atoms if sub.GetAtomWithIdx(idx).GetFormalCharge() != 0)
+        if not (
+            len(frag_single) <= 6
+            and sub.GetNumAtoms() <= RESONANCE_MAX_FRAG_ATOMS
+            and sub_rings <= RESONANCE_MAX_FRAG_RINGS
+            and sub_arom <= RESONANCE_MAX_FRAG_AROM
+            and len(conj_bonds) <= RESONANCE_MAX_CONJ_BONDS
+            and conj_charged <= RESONANCE_MAX_CONJ_CHARGED
+        ):
+            continue
         try:
             # Kekulize copy before ResonanceMolSupplier so aromatic vs dearomatized inputs
             # (e.g. V(V) pyridine-thiosemicarbazone `pvk_2983540`) yield the EXACT same resonance set!
-            lig_res = Chem.Mol(lig.GetMol())
+            sub_res = Chem.Mol(sub)
             try:
-                Chem.Kekulize(lig_res, clearAromaticFlags=True)
+                Chem.Kekulize(sub_res, clearAromaticFlags=True)
             except Exception:
-                lig_res = lig.GetMol()
-            sup = Chem.ResonanceMolSupplier(lig_res, 0, RESONANCE_MAX)
+                sub_res = sub
+            sup = Chem.ResonanceMolSupplier(sub_res, 0, RESONANCE_MAX)
             n = len(sup)
         except Exception:
-            sup, n = None, 0
-    else:
-        sup, n = None, 0
-    if n >= RESONANCE_MAX:
-        n = 0
+            continue
+        if n <= 0 or n >= RESONANCE_MAX:
+            continue
+        variants: List[Tuple[Dict[int, int], List[Tuple[int, int, Chem.BondType]]]] = []
+        for k in range(n):
+            res_sub = sup[k]
+            if res_sub is None:
+                continue
+            ok = True
+            q_map: Dict[int, int] = {}
+            for a in res_sub.GetAtoms():
+                orig_i = orig_by_sub[a.GetIdx()]
+                q_new = a.GetFormalCharge()
+                if orig_i not in contacts:
+                    if q_new != q_lig[orig_i]:
+                        ok = False
+                        break
+                else:
+                    s_new = q0[orig_i] - q_new
+                    if not (0 <= s_new <= len(contacts[orig_i])):
+                        ok = False
+                        break
+                q_map[orig_i] = q_new
+            if not ok:
+                continue
+            b_list = [
+                (orig_by_sub[b.GetBeginAtomIdx()], orig_by_sub[b.GetEndAtomIdx()], b.GetBondType())
+                for b in res_sub.GetBonds()
+            ]
+            variants.append((q_map, b_list))
+        if variants and total_combos * len(variants) <= RESONANCE_MAX:
+            frag_variants.append(variants)
+            total_combos *= len(variants)
 
-    q_lig = {a.GetIdx(): a.GetFormalCharge() for a in lig.GetAtoms()}
     base_arom = sum(1 for a in mol.GetAtoms() if a.GetIsAromatic())
     best, best_key, tried = base, (-base_arom, base), 0
-    for k in range(max(n, 1)):
-        res = sup[k] if n else lig.GetMol()
-        if res is None:
-            continue
+    combo_iter = product(*frag_variants) if frag_variants else [()]
+    for combo in combo_iter:
+        if deadline is not None and time.monotonic() >= deadline:
+            return best
+        res = Chem.RWMol(lig_mol)
+        for q_map, b_list in combo:
+            for orig_i, q_new in q_map.items():
+                atom = res.GetAtomWithIdx(orig_i)
+                atom.SetIsAromatic(False)
+                atom.SetFormalCharge(q_new)
+            for u, v, bt in b_list:
+                bond = res.GetBondBetweenAtoms(u, v)
+                if bond is not None:
+                    bond.SetIsAromatic(False)
+                    bond.SetBondType(bt)
         cov: Dict[int, int] = {}
         ok = True
         for a in res.GetAtoms():
@@ -379,7 +510,7 @@ def canonical_resonance(mol: Chem.Mol, keep_stereo: bool = True) -> str:
         choices = [[(i, set(c)) for c in combinations(contacts[i], s)] for i, s in cov.items()]
         for pick in product(*choices):
             tried += 1
-            if tried > RESONANCE_MAX:
+            if tried > RESONANCE_MAX or (deadline is not None and time.monotonic() >= deadline):
                 return best
             cand = Chem.RWMol(res)
             for i, covalent in pick:
@@ -472,7 +603,9 @@ def _canonicalize_all_dative_anionic_pi(mol: Chem.Mol, keep_stereo: bool = True)
     return cur
 
 
-def _canon_once(smiles: str, keep_stereo: bool = True) -> Tuple[Optional[str], str]:
+def _canon_once(
+    smiles: str, keep_stereo: bool = True, deadline: Optional[float] = None
+) -> Tuple[Optional[str], str]:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None, "rdkit_parse_error"
@@ -480,18 +613,29 @@ def _canon_once(smiles: str, keep_stereo: bool = True) -> Tuple[Optional[str], s
         a.SetAtomMapNum(0)
     back = encode_labels(mol)
     mol = _canonicalize_all_dative_anionic_pi(mol, keep_stereo=keep_stereo)
-    return decode_labels(canonical_resonance(mol, keep_stereo=keep_stereo), back, keep_stereo=keep_stereo), ""
+    return (
+        decode_labels(
+            canonical_resonance(mol, keep_stereo=keep_stereo, deadline=deadline),
+            back,
+            keep_stereo=keep_stereo,
+        ),
+        "",
+    )
 
 
-def canon_core(smiles: Optional[str], keep_stereo: bool = True) -> Tuple[Optional[str], str]:
+def canon_core(
+    smiles: Optional[str], keep_stereo: bool = True, deadline: Optional[float] = None
+) -> Tuple[Optional[str], str]:
     """Fixpoint resonance-canonical SMILES (supports CXSMILES `|$...$|` labels)."""
     if not smiles or not isinstance(smiles, str):
         return None, "empty"
-    cur, err = _canon_once(smiles.strip(), keep_stereo=keep_stereo)
+    cur, err = _canon_once(smiles.strip(), keep_stereo=keep_stereo, deadline=deadline)
     if cur is None:
         return None, err
     for _ in range(FIXPOINT_PASSES):
-        nxt, err = _canon_once(cur, keep_stereo=keep_stereo)
+        if deadline is not None and time.monotonic() >= deadline:
+            return cur, ""
+        nxt, err = _canon_once(cur, keep_stereo=keep_stereo, deadline=deadline)
         if nxt is None:
             return None, f"non_reparseable: {err}"
         if nxt == cur:
@@ -600,6 +744,7 @@ def repair_v4(
     keep_stereo: bool = True,
     canon_after: bool = True,
     normalize_markush_lx: bool = False,
+    deadline: Optional[float] = None,
 ) -> Tuple[str, str]:
     """Normalize coordination SMILES/CXSMILES under `metal-coord-canon-v4` without any reference.
 
@@ -1008,7 +1153,7 @@ def repair_v4(
             return raw, "fallback"
         inter = decode_labels(Chem.MolToSmiles(edited, isomericSmiles=keep_stereo), back, keep_stereo=keep_stereo)
         if canon_after:
-            candidate, error = canon_core(inter, keep_stereo=keep_stereo)
+            candidate, error = canon_core(inter, keep_stereo=keep_stereo, deadline=deadline)
             if not candidate or error:
                 return raw, "fallback"
         else:
@@ -1040,6 +1185,7 @@ def canon_v3(
     keep_stereo: bool = True,
     apply_molfile_fixes: bool = False,
     normalize_markush_lx: bool = False,
+    deadline: Optional[float] = None,
 ) -> Tuple[Optional[str], str]:
     """Top-level `CANON_VERSION = 3` canonicalizer (`repair_v4` + fixpoint aromatic-first `canonical_resonance`)."""
     if not smiles or not isinstance(smiles, str):
@@ -1051,11 +1197,12 @@ def canon_v3(
         keep_stereo=keep_stereo,
         canon_after=True,
         normalize_markush_lx=normalize_markush_lx,
+        deadline=deadline,
     )
     if status == "unscorable":
         return None, "rdkit_parse_error"
     if status == "fallback":
-        return canon_core(smiles, keep_stereo=keep_stereo)
+        return canon_core(smiles, keep_stereo=keep_stereo, deadline=deadline)
     return rep, ""
 
 

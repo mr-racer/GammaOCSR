@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import math
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from rdkit import Chem, RDLogger
@@ -67,6 +68,7 @@ def _canonicalize_candidate(
     raw_s: str,
     enable_option_a: bool = True,
     pre_expanded: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[Tuple[str, str, bool, bool]]:
     """Expand & canonicalize one raw E-SMILES beam -> `(rep_cxsmiles, group_key, is_metal, is_markush)`."""
     exp = pre_expanded if pre_expanded is not None else expand_odan_beta_esmiles(raw_s)
@@ -79,13 +81,13 @@ def _canonicalize_candidate(
     has_ring_m = (" |" in exp) and (",m:" in exp or " |m:" in exp)
 
     if is_met and not has_ring_m:
-        rep, err = canon_v3(exp, enable_option_a=enable_option_a, keep_stereo=True)
+        rep, err = canon_v3(exp, enable_option_a=enable_option_a, keep_stereo=True, deadline=deadline)
         if not rep or err:
             if is_mk:
                 rep = exp
             else:
                 return None
-        gk, err_g = canon_v3(rep, enable_option_a=enable_option_a, keep_stereo=False)
+        gk, err_g = canon_v3(rep, enable_option_a=enable_option_a, keep_stereo=False, deadline=deadline)
         if not gk or err_g:
             gk = canonical_markush_signature(rep, keep_stereo=False) if is_mk else None
         if not gk:
@@ -118,6 +120,7 @@ def rerank_beams(
     enable_option_a: bool = True,
     pre_expanded: Optional[str] = None,
     compute_veto: bool = True,
+    per_item_timeout_s: Optional[float] = 5.0,
 ) -> RerankedPrediction:
     """Select the best candidate from decoded beams using the full Gamma v1.1 reranker.
 
@@ -126,6 +129,12 @@ def rerank_beams(
     """
     if not beams:
         return RerankedPrediction("", "", [], 0.0, True, False, False)
+
+    deadline = (
+        time.monotonic() + float(per_item_timeout_s)
+        if per_item_timeout_s is not None and float(per_item_timeout_s) > 0.0
+        else None
+    )
 
     c = {**DEFAULT_RERANKER_CFG, **(cfg or {})}
     w_head = float(c["w_head"])
@@ -144,7 +153,9 @@ def rerank_beams(
     # Fast path for single greedy beam (avoids redundant Marginal MAP overhead while preserving canon_v3 & veto)
     if len(beams) == 1:
         raw_s, conf_v, _, tids = beams[0]
-        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a, pre_expanded=pre_expanded)
+        parsed = _canonicalize_candidate(
+            raw_s, enable_option_a=enable_option_a, pre_expanded=pre_expanded, deadline=deadline
+        )
         if parsed is None:
             return RerankedPrediction("", raw_s, list(tids), float(conf_v), True, False, False)
         rep, _, is_met, is_mk = parsed
@@ -160,7 +171,9 @@ def rerank_beams(
 
     groups: Dict[str, dict] = {}
     for ri, (raw_s, conf_v, norm_lp, tids) in enumerate(beams):
-        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a)
+        if deadline is not None and groups and time.monotonic() >= deadline:
+            break
+        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a, deadline=deadline)
         if parsed is None:
             continue
         rep, gk, is_met, is_mk = parsed

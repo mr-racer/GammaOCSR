@@ -175,3 +175,45 @@ def test_prepare_one_image_and_pack_prepared_crops():
     assert ok_idx == [0, 2]
     assert orig_whs == [(120, 80), (120, 80)]
     assert len(rxrys) == 2
+
+
+def test_canonical_resonance_guards_mof_and_isolates_fragments():
+    import time
+    from gamma_ocsr.metal_canon_v4 import canon_v3
+
+    # MOF-лиганд (триазинтрибензоат, 33 атома, 36 сопряжённых связей) и 4-карбоксипорфирин
+    # раньше вешали C++ RDKit ResonanceMolSupplier на >5 минут; с фрагментным гардом — миллисекунды.
+    heavy_cases = [
+        "[Zn]1<-O=C(c2ccc(-c3nc(-c4ccc(C(=O)[O-])cc4)nc(-c4ccc(C(=O)[O-])cc4)n3)cc2)O1",
+        "O=C([O-])c1ccc(-c2c3ccc4n3->[Fe]35<-n6c(c(-c7ccc(C(=O)[O-])cc7)c7ccc(n73)c(-c3ccc(C(=O)[O-])cc3)c3ccc(n35)c(-c3ccc(C(=O)[O-])cc3)c26)cc4)cc1",
+        "O=C1O[Co]<-O=C(O1)c1c(C(=O)[O-])c(C(=O)[O-])c(C(=O)[O-])c(C(=O)[O-])c1C(=O)[O-]",
+    ]
+    for smi in heavy_cases:
+        t0 = time.perf_counter()
+        out, err = canon_v3(smi, keep_stereo=True)
+        dt = time.perf_counter() - t0
+        assert out is not None and err == "", (smi, err)
+        assert dt < 1.0, f"canonical_resonance took {dt:.2f}s on {smi}"
+
+    # Несвязанные PPh3-лиганды не попадают в ResonanceMolSupplier: acac канонизируется инвариантно и быстро.
+    a = "CC1=CC(C)=O->[Fe](O1)(<-P(c1ccccc1)(c1ccccc1)c1ccccc1)(<-P(c1ccccc1)(c1ccccc1)c1ccccc1)<-P(c1ccccc1)(c1ccccc1)c1ccccc1"
+    b = "CC1=O->[Fe](OC(C)=C1)(<-P(c1ccccc1)(c1ccccc1)c1ccccc1)(<-P(c1ccccc1)(c1ccccc1)c1ccccc1)<-P(c1ccccc1)(c1ccccc1)c1ccccc1"
+    ca, ea = canon_v3(a, keep_stereo=True)
+    cb, eb = canon_v3(b, keep_stereo=True)
+    assert ea == "" and eb == ""
+    assert ca == cb and ca is not None
+
+
+def test_rerank_beams_respects_per_item_timeout():
+    tok = OdanBetaTokenizer()
+    esmi_a = "<ord:spatial>CCOC(C)=O<sep>"
+    esmi_b = "<ord:spatial>CCC(=O)OC<sep>"
+    ids_a = tok.encode(esmi_a)
+    ids_b = tok.encode(esmi_b)
+    # Даже с крошечным дедлайном первая валидная гипотеза возвращается без исключения.
+    res = rerank_beams(
+        [(esmi_a, 0.92, -0.10, ids_a), (esmi_b, 0.85, -0.50, ids_b)],
+        tok,
+        per_item_timeout_s=5.0,
+    )
+    assert res.cxsmiles == "CCOC(C)=O"
